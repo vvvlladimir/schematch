@@ -3,7 +3,13 @@
 Matching the 100 product tables in `vorbereitete_tabellen/` with Schematch,
 following the Data Engineering practical (Einführung, WS 2026/27): search-space
 reduction, pairwise matching, clustering and 1:n/n:m correspondences (step 1
-of the "Vorgehensweise").
+of the "Vorgehensweise", slide 8).
+
+Schematch itself only computes similarity matrices. Everything the slides list
+as missing from it (slide 10: "Bisher keine Suchraumreduzierung und kein
+Clustering") — blocking, clustering, the selection of 1:n/n:m correspondences
+and the evaluation without ground truth — is done by the Python tools in
+`tools/wdc_*.py` around it.
 
 ## 1. Summary
 
@@ -22,7 +28,11 @@ of the "Vorgehensweise").
   correspondences of four of the seven matchers (95.8% of the combined
   matcher). It suits KolmogorovSmirnov less (74%) and PMF and ValueShapeRole
   not at all (38–43%). Token-based blockers (inverted index, MinHash/LSH) are
-  unsuitable here.
+  unsuitable here. Six more blockers from the literature (D3L, Starmie,
+  LSH Ensemble/JOSIE, sorted neighbourhood, meta-blocking) were tested
+  against the ground truth (section 4.3); none beats two-pass type blocking,
+  and its combination with a top-3 cut per table is the best higher-RR option
+  (75.6% RR, 97.9% of the true pairs).
 - **Clustering:** the pairwise correspondences of the combined matcher, with
   two-pass type blocking as prefilter, form 59 clusters, i.e. attributes of a
   shared Product schema.
@@ -37,11 +47,21 @@ One table per web shop, 100 products each, values in many languages and
 currencies. Column headers are flattened schema.org property paths
 (`offers.price`, `brand.name`).
 
+### 2.1 From the raw corpus to CSV
+
 `vorbereitete_tabellen/` is derived from the raw corpus (WDC Schema.org Table
 Corpus 2023, Product, top 100 sites; one `Product_<site>_October2023.json.gz`
 per shop, JSON Lines, 790 MB) by `tools/wdc_expand.py`, which reproduces it
-byte for byte. Nested objects become `a.b`, lists `a[]`, lists of objects
-`a[].b`; `row_id` and `page_url` are dropped. Each table keeps the **first 100
+byte for byte. Each JSON record becomes one row; nested values are flattened
+into column names:
+
+| JSON | Column |
+|---|---|
+| `{"offers": {"price": 5}}` | `offers.price` |
+| `{"image": ["a.jpg", "b.jpg"]}` | `image[]` |
+| `{"offers": [{"price": 5}]}` | `offers[].price` |
+
+`row_id` and `page_url` are dropped. Each table keeps the **first 100
 records** of its file but lists every column that occurs anywhere in the
 file, which is why many columns are empty.
 
@@ -50,6 +70,29 @@ them share a page URL (kozaleathers.com: all 100 from 3 of its 654 pages;
 farfetch.com: all 100 from 9 pages). `tools/wdc_expand.py expand --sample random`
 draws a uniform, seeded sample instead; the results below use the first
 records.
+
+### 2.2 Cleaning (`tools/wdc_prepare.py clean`)
+
+The input files are never changed; cleaned copies go to
+`datasets-local/wdc/clean/`. Every column passes through four rules, in this
+order:
+
+1. **Lists keep their first value.** A cell such as `["31.70", "31.16"]` is
+   parsed as JSON and replaced by its first non-empty element (`31.70`). This
+   keeps one value per cell, so the rows of a table stay aligned.
+2. **Null words become empty.** `undefined`, `null`, `none`, `nan`, `n/a`,
+   `na`, `-` and `[]` (any case) become the empty string.
+3. **Numbers are normalized, but only in numeric columns.** A column counts as
+   numeric when at least 80% of its non-empty values parse as numbers. Only
+   then are currency symbols and separators removed and exponents expanded:
+   `$116.45` → `116.45`, `1,299.00` → `1299.00`, `12,5` → `12.5`,
+   `2.4E1` → `24`. The 80% threshold protects identifier columns: a code like
+   `12E3` in an SKU column is never rewritten to `12000`.
+4. **Columns split by JSON shape are joined.** Some shops publish a price
+   sometimes as an object and sometimes as a list, so flattening produces
+   both `offers.price` and `offers[].price`. Columns whose names are equal
+   once `[]` and case are ignored are joined into one — but only when no row
+   fills more than one of them, so no value is lost or overwritten.
 
 | | Raw | After cleaning |
 |---|---|---|
@@ -66,14 +109,24 @@ records.
 | Numbers normalized (`2.4E1` → 24, `$116.45` → 116.45) in mostly numeric columns | 1,489 cells |
 | Columns split by JSON shape (`offers.price` / `offers[].price`) joined when they never overlap | 205 columns |
 
-Empty columns are left out: there is nothing to match from.
+Empty columns are left out: there is nothing to match from. The 624,076
+pairs are all pairs of non-empty columns from two different shops; pairs
+within one shop are never compared.
 
 ## 3. Pipeline
 
 ```
-clean → scenarios (all shop pairs) → Schematch matchers → blocker evaluation
-                                                        → clustering (shared schema)
-                                                        → 1:n / n:m correspondences
+raw JSON ──wdc_expand──► 100 CSV ──wdc_prepare──► cleaned tables (1,124 columns)
+                                                        │
+                                    wdc_scenarios: 4,950 shop pairs → Schematch (Java)
+                                                        │
+                                  7 similarity matrices per shop pair
+                                                        │
+                       wdc_matches: normalize, average, mutual top-1
+                         ├──► wdc_candidates  blocker evaluation (PC / RR)
+                         ├──► wdc_schema      clustering (shared schema)
+                         ├──► wdc_complex     1:n / n:m correspondences
+                         └──► wdc_evaluate    precision / recall against the ground truth
 ```
 
 | Step | Tool |
@@ -86,14 +139,58 @@ clean → scenarios (all shop pairs) → Schematch matchers → blocker evaluati
 | Reading matcher outputs, mutual top-1 | `tools/wdc_matches.py` |
 | Clustering | `tools/wdc_schema.py` |
 | 1:n and n:m correspondences | `tools/wdc_complex.py` |
+| Evaluation against the ground truth | `tools/wdc_evaluate.py` |
 
-**Matchers** (fast Schematch first-line matchers, no Python server, no model):
-one label matcher (`LevenshteinMatcher`, on the column names) and six instance
-matchers (`PMFMatcher`, `KolmogorovSmirnovMatcher`, `JensenShannonValueMatcher`,
-`ValueShapeRoleMatcher`, `CharDistributionMatcher`, `PatternProfileMatcher`).
-The **combined matcher** is the mean of the seven min-max normalized score
-matrices. A matcher's **correspondences** are its mutual top-1 pairs per shop
-pair: both columns are each other's best partner with a positive score.
+### 3.1 Running Schematch on all shop pairs
+
+Schematch matches one *source* table against one *target* table. So
+`wdc_scenarios.py build` writes one Schematch scenario per pair of shops:
+C(100, 2) = **4,950 scenarios**, each with `source/<shop A>.csv` and
+`target/<shop B>.csv` (empty columns removed). `config` writes a Schematch
+configuration that runs only the first-line matchers, saves their outputs and
+switches evaluation off (Schematch has no ground truth for these data). `run`
+starts `de.uni_marburg.schematch.Main` with that configuration; the active
+configuration in `src/main/resources` is not touched.
+
+The output of every matcher for every shop pair is a **similarity matrix**:
+one row per column of shop A, one column per column of shop B, each cell a
+score (higher = more similar). The whole run takes about 30 seconds.
+
+### 3.2 The seven matchers
+
+Fast Schematch first-line matchers only: no Python server, no trained model.
+One matcher looks at the column names (label-based, slide 7 "schema based"),
+six look at the values (instance-based).
+
+| Matcher | Looks at | How the score is computed |
+|---|---|---|
+| `LevenshteinMatcher` | column name | `1 − edit distance / length of the longer name`. `offers.price` vs. `offers.lowprice`: distance 3, longer name 15 characters → 0.8. |
+| `CharDistributionMatcher` | characters of the values | Character features of Sherlock (Hulsebos et al. 2019): for each of the 95 printable ASCII characters plus one "other" bucket, the share of cells containing it and its mean count per cell (194 numbers per column). Score = cosine of the two vectors. Prices (digits, `.`) look like prices, URLs (`/`, `:`, `h`, `t`) like URLs. |
+| `PatternProfileMatcher` | format of the values | Each value becomes its shape: upper-case letter → `A`, lower-case → `a`, digit → `9`, other characters kept, repeats collapsed (`2024-01-31` → `9-9-9`, `ABC-123` → `A-9`). Score = 1 − Jensen–Shannon divergence of the two shape distributions. |
+| `JensenShannonValueMatcher` | the values themselves | Score = 1 − Jensen–Shannon divergence of the value frequencies. High only when both columns contain the *same* values (`EUR`, `https://schema.org/InStock`). Precise, but finds few pairs, because most attributes share no values across shops. |
+| `KolmogorovSmirnovMatcher` | value distribution | Score = 1 − two-sample Kolmogorov–Smirnov statistic (largest gap between the two empirical distribution functions). If at least 90% of both columns are numbers it compares the numbers, otherwise the **lengths** of the values. |
+| `PMFMatcher` | value frequencies, without the values | The frequencies of the distinct values are sorted in descending order; the values themselves are thrown away. Score = `1 − ‖p − q‖₂ / √2`. Two columns whose 100 values are all different (name, description, SKU, URL) have the same profile `[0.01, 0.01, …]` and score 1, so PMF cannot tell most columns apart. |
+| `ValueShapeRoleMatcher` | the column's role in its own table | Compares each column with the other columns *of its own table* by CharDistribution and keeps three numbers: maximum, mean and share ≥ 0.5 of those similarities. Score = 1 − mean absolute difference of the three numbers. Three numbers carry little information. |
+
+### 3.3 Combined matcher and correspondences
+
+The matchers' scores live on different scales, so for each shop pair every
+matrix is **min-max normalized**: `(score − min) / (max − min)` over the whole
+matrix, so its smallest cell becomes 0 and its largest 1. The **combined
+matcher** is the cell-wise mean of the seven normalized matrices
+(`wdc_matches.py`).
+
+A matrix is turned into correspondences by **mutual top-1**: cell (i, j) is a
+correspondence when column j is the best partner of column i (maximum of row
+i), column i is the best partner of column j (maximum of column j), and the
+score is positive. Ties are kept. Example: shop A's `price` and shop B's
+`offers.price` correspond when no other column of B is closer to `price` and
+no other column of A is closer to `offers.price`.
+
+Mutual top-1 gives every column at most one partner per shop pair, so it
+yields 1:1 correspondences only. It uses **no threshold**: a column that has
+no true counterpart in the other shop still gets a partner when the two
+happen to be each other's best choice.
 
 | Matcher | Correspondences |
 |---|---|
@@ -108,16 +205,22 @@ pair: both columns are each other's best partner with a positive score.
 
 ## 4. Search-space reduction
 
-**Evaluation (slide 13).** The blockers act as a prefilter for the matchers:
-they should remove only pairs that are unlikely to match. The correspondences
-a matcher finds on *all* pairs are its reference:
+**Why.** Comparing every column with every column grows quadratically. For
+these 1,124 columns the 624,076 pairs are cheap, but the other corpora of
+slide 9 have up to millions of columns. A blocker is a cheap prefilter: it
+removes pairs that are unlikely to match, and only the remaining
+*candidates* go to the (expensive) matchers.
+
+**Evaluation (slide 13).** Each matcher's correspondences on *all* pairs serve
+as its reference (the ground truth of section 7 is the second, decisive
+reference; `blocker_evaluation.csv` has both):
 
 - **PC** (pair completeness) = correspondences of the matcher kept by the
   blocker / all correspondences of the matcher;
 - **RR** (reduction ratio) = 1 − candidates / all 624,076 pairs.
 
 A blocker suits a matcher when PC is close to 100% and RR is high. Blockers
-look only at values, never at column names.
+look only at values, never at column names (`wdc_candidates.py`).
 
 | Blocker | RR | CharDist | JS | KS | Leven. | PMF | Pattern | VShape | **Mean** |
 |---|---|---|---|---|---|---|---|---|---|
@@ -130,21 +233,57 @@ look only at values, never at column names.
 | Inverted index on value tokens | 81.1% | 61.7% | 77.5% | 54.6% | 61.0% | 32.4% | 32.0% | 29.6% | 64.4% |
 | MinHash + LSH (16 bands × 4 rows) | 99.1% | 15.0% | 34.5% | 8.8% | 11.7% | 3.2% | 8.7% | 4.3% | 12.7% |
 
-**Blockers.**
+### 4.1 The blockers
 
-- **Type blocking:** each column gets a type from the majority of its first
-  100 values: number, date, currency (ISO 4217 code), URL, schema.org
-  enumeration, code, text. Only columns of the same type are compared. The
-  second pass also compares number with code (an SKU is numeric in one shop
-  and alphanumeric in another); the third also code with text.
-- **Top-k:** after three-pass blocking, keep for each column its k nearest
-  columns per other table by nine value features (length, share of digits,
-  letters, spaces, punctuation, upper case, distinct values, words).
-- **Size filter:** drop pairs whose distinct-value counts differ by more than
-  a factor of ten.
-- **Inverted index / MinHash + LSH:** pairs of columns that share value tokens.
+**Type blocking.** Every value gets a type; the column gets the type most of
+its values have (majority vote over its first 100 values, i.e. all of them
+here). The rules are tried in this order and the first that fits wins:
 
-**Findings.**
+| Type | Rule | Example |
+|---|---|---|
+| enum | contains `schema.org/`, or is a schema.org availability/condition word | `https://schema.org/InStock`, `in_stock` |
+| url | starts with `http:`, `https:` or `//` | `https://shop.com/p/1` |
+| date | `yyyy-mm-dd`, `dd.mm.yyyy` or `Oct 21, 2023` (also with `/`, `.`, `-`) | `2023-10-04` |
+| currency | a three-letter ISO 4217 code | `EUR`, `USD` |
+| number | plain number | `116.45` |
+| code | 3–80 characters without spaces that contain a digit (or look like `abc-Def`) | `AB-12345`, `SKU_9` |
+| text | everything else | `Leather jacket, black` |
+
+Columns are put into buckets by type, and only columns in the same bucket
+(and from different shops) become candidates. The passes widen this:
+
+- **Pass 1:** same type only.
+- **Pass 2:** additionally, number and code share a bucket. An SKU is
+  `12345` in one shop and `AB-12345` in another.
+- **Pass 3:** additionally, code and text share a bucket (identifiers with
+  spaces fall to text).
+
+The candidates of "two passes" are the union of the pairs of passes 1 and 2;
+"three passes" adds pass 3.
+
+**Top-k per table** (on top of three passes). Every column is described by
+nine value features: log of the mean value length, log of its standard
+deviation, the shares of digits, letters, spaces, punctuation and upper-case
+letters, the share of distinct values, and log of the mean number of words.
+Each feature is standardized (z-score over all columns). Of its candidate
+pairs, each column keeps only the k closest columns (Euclidean distance) per
+other table; a pair stays when either side keeps it.
+
+**Size filter** (on top of three passes). A pair is dropped when one column
+has more than ten times as many distinct values as the other.
+
+**Inverted index on value tokens.** The values are split into lower-case word
+tokens (`\w+`). Tokens that occur in more than 10% of all columns are ignored
+as too common (like stop words). Two columns are candidates when they share
+at least one remaining token.
+
+**MinHash + LSH.** Each column's token set gets a MinHash signature of 64
+hash values; the signature is cut into 16 bands of 4 values. Two columns are
+candidates when at least one band is identical. This catches pairs whose
+token sets have a Jaccard similarity of roughly 0.5 or more
+((1/16)^(1/4) ≈ 0.5).
+
+### 4.2 Findings
 
 1. **Two-pass type blocking is the best compromise** for the combined matcher:
    95.8% of its correspondences at 71.5% reduction. A third pass adds 0.2 PC
@@ -153,22 +292,128 @@ look only at values, never at column names.
    blocking suits JensenShannon, PatternProfile, CharDistribution and
    Levenshtein (91–99%). It does not suit PMF and ValueShapeRole: most of
    their correspondences pair columns of different types (e.g. a number with
-   a text). Without ground truth it stays open whether those are true
-   correspondences the blocker loses or wrong ones it rightly removes.
+   a text). Section 7 shows that these were mostly wrong correspondences,
+   which the blocker rightly removes.
 3. **Top-1 and the size filter** buy RR with PC roughly one to one; top-1
    reaches 88% RR but loses 16% of the combined matcher's correspondences.
 4. **Token-based blockers fail.** Different shops sell different products in
    different languages, so columns with the same meaning share almost no
    values. Inverted index and MinHash/LSH therefore lose most correspondences.
 
+### 4.3 Blockers from the literature
+
+PC against the matchers' own decisions cannot show whether a blocker drops
+*correct* pairs, so the blockers below are scored against the ground truth
+(section 7): **PC (GT)** = true pairs kept / all 32,687 true pairs. All of them
+look at values only; parameters were chosen by a small sweep on these data.
+
+| Blocker | Source idea | RR | PC (GT) |
+|---|---|---|---|
+| Type, two passes (reference) | section 4.1 | 71.5% | **99.5%** |
+| **Two passes + top-3 per table** | section 4.1, on the two-pass set | **75.6%** | **97.9%** |
+| kNN on value features, top-3 per table | embedding/HNSW candidate retrieval (Starmie, ColRel) | 62.3% | 94.9% |
+| Sorted neighbourhood, window 250 | Hernández & Stolfo; key = type, main shape, length | 60.6% | 88.6% |
+| SimHash on value features (6 bits × 10 tables) | random-hyperplane LSH of Starmie, D3L | 76.7% | 86.6% |
+| Meta-blocking (type + shape + length blocks, WNP) | Papadakis et al., Blast | 85.0% | 73.4% |
+| Shape MinHash + LSH (32 bands × 1 row) | D3L format (regex) index | 85.8% | 61.5% |
+| Token containment ≥ 0.5 | LSH Ensemble, JOSIE (joinability) | 97.4% | 19.0% |
+
+*Shape* of a value: runs of upper-case letters, lower-case letters, digits and
+spaces become `A`, `a`, `9` and `_` (`RM-SUZH-009` → `A-A-9`). kNN and SimHash
+use the nine standardized value features of section 4.1 in place of language
+model embeddings (no embedding model is installed).
+
+Findings:
+
+1. **Nothing beats two-pass type blocking on PC.** Every alternative that
+   reaches a higher RR pays with far more true pairs than the type rules do.
+2. **Feature kNN and SimHash are the next best** (87–95%), but without the
+   type rule they mix up columns that look alike yet differ in type, so they
+   need a lower RR for the same PC. As a filter on top of two-pass type
+   blocking, the top-3 cut is best: +4.1 points RR for −1.6 points PC. SimHash
+   (6 bits × 20 tables) on top of type blocking (81% RR, 91% PC) and the other combinations lose more.
+3. **Shape LSH and meta-blocking are too strict.** The same concept has many
+   formats across shops (prices `9.9` vs `9`, SKUs `9` vs `A-A-9`), so blocks on
+   shapes split true pairs; meta-blocking prunes exactly the pairs that share
+   only the coarse type block.
+4. **Containment (joinability) is the wrong criterion here.** LSH Ensemble and
+   JOSIE look for columns that share values, i.e. joinable tables. Shops sell
+   different products, so columns with the same meaning rarely share values.
+
+### 4.4 Run time
+
+`blocker_evaluation.csv` also has time columns (seconds, Apple Silicon, one
+thread):
+
+- **blocker time:** measured wall time of the blocker (`time.perf_counter`).
+  Blockers built on another one include its time. The column profiles that all
+  blockers share (types, tokens, shapes, features) take another 1.7 s once.
+- **matcher time:** Schematch logs the time of every matcher on every shop
+  pair (`MatchingStep`, `System.nanoTime`). The matchers always compute the
+  full matrix, so the time *with* a blocker is estimated. Per matcher, a
+  non-negative least-squares fit over the 4,950 shop pairs splits the time into
+  a per-column part (profiling each column, still needed after blocking) and a
+  per-column-pair part, which shrinks with the share of pairs kept:
+  `time = fixed + pairs × (1 − RR)`. The row "No blocker" holds the measured times.
+
+| Matcher | Measured, all pairs | Per column (fixed) | Per pair | R² of the fit |
+|---|---|---|---|---|
+| JensenShannonValue | 4.19 s | 2.33 s | 1.86 s | 0.66 |
+| PatternProfile | 3.06 s | 2.46 s | 0.60 s | 0.52 |
+| ValueShapeRole | 2.76 s | 2.76 s | 0.00 s | 0.57 |
+| PMF | 2.47 s | 0.59 s | 1.88 s | 0.82 |
+| CharDistribution | 1.38 s | 1.29 s | 0.09 s | 0.33 |
+| KolmogorovSmirnov | 1.13 s | 1.06 s | 0.07 s | 0.33 |
+| Levenshtein | 0.30 s | 0.02 s | 0.28 s | 0.33 |
+| **All seven** | **15.3 s** | **10.5 s** | **4.8 s** | |
+
+| Blocker | Blocker | Matchers (est.) | Total |
+|---|---|---|---|
+| No blocker | – | 15.3 s | 15.3 s |
+| **Type, two passes** | 0.07 s | 11.9 s | **11.9 s** |
+| Two passes + top-3 per table | 0.67 s | 11.7 s | 12.3 s |
+| kNN on value features, top-3 | 1.53 s | 12.3 s | 13.8 s |
+| MinHash + LSH on value tokens | 9.70 s | 10.5 s | 20.2 s |
+
+Findings:
+
+1. **On this corpus blocking saves at most about a quarter of the time.** Two
+   thirds of the matching time is spent per column (building value profiles),
+   which a blocker cannot remove. Only PMF, JensenShannon and Levenshtein
+   spend most of their time per pair.
+2. **Type blocking is also the cheapest blocker** (0.07 s). The extra top-3 cut
+   costs more (nearest-neighbour search in Python) than it saves in the matchers.
+3. **MinHash makes the run slower** than no blocking: 64 MD5 hashes per token
+   in pure Python cost more than the matching they avoid.
+4. The saving grows with the corpus: the per-pair part grows with the square
+   of the number of columns, the fixed part only linearly.
+
+The per-shop-pair times are a few tenths of a millisecond, so the fits are noisy
+(R² 0.33–0.82); the split into fixed and per-pair time is an estimate.
+
 ## 5. Clustering
 
-The combined matcher with two-pass type blocking as prefilter (pairs the
-blocker removes get score 0) gives 28,688 pairwise correspondences over the
-4,950 shop pairs. They are clustered like duplicates in entity matching, with
-one rule: **one column per shop and cluster**. Correspondences are joined
-strongest first; a join that would put two columns of the same shop into one
-cluster is refused.
+Pairwise correspondences say "column a of shop A matches column b of shop
+B". The goal of clustering is the step from pairs to a **shared schema**:
+groups of columns that mean the same thing in all shops, just as duplicate
+pairs become entity clusters in entity matching (slide 8).
+
+**Input.** The combined matcher with two-pass type blocking as prefilter:
+cells of pairs the blocker removes are set to 0, then mutual top-1 is taken
+per shop pair. This gives 28,688 correspondences (edges) over the 4,950 shop
+pairs, each with its score.
+
+**Algorithm** (`wdc_schema.py`). Every column starts as its own cluster. The
+edges are sorted by score, strongest first, and each edge joins the clusters
+of its two columns (union-find, like Kruskal's algorithm). One rule:
+**one column per shop and cluster** — a join is refused when the two clusters
+already contain columns of the same shop.
+
+The rule matters. Without it, chains such as `name` — `brand.name` —
+`brand` — `manufacturer.name` would merge most columns into a few huge
+clusters; with it, every cluster can be read as one attribute that each shop
+has at most once. Because edges are processed strongest first, a column ends
+up in the cluster of its most confident partners.
 
 Result: **59 clusters** (33 with at least five shops, 16 single columns),
 written to `results/<run>/global_schema.csv`. Largest clusters:
@@ -190,18 +435,37 @@ written to `results/<run>/global_schema.csv`. Largest clusters:
 
 Clusters of fixed formats (currency, availability, validity date) are clean.
 Brand is split over two clusters, and the product identifiers (sku, mpn, gtin)
-mix, because by their values alone they are hard to tell apart.
+mix, because by their values alone they are hard to tell apart: `AB12345`
+may be an SKU or a manufacturer part number.
 
 ## 6. 1:n and n:m correspondences
 
 Mutual top-1 gives every column at most one partner, so it yields only 1:1
-correspondences. To derive 1:n and n:m, the selection is widened as in COMA
-(selection *MaxDelta + Both*; Do & Rahm 2002, Massmann et al. 2011): on the
-combined matrix with the type-blocker prefilter, a pair is kept when its score
-is within a relative distance δ of the best score of its row **and** of its
-column. δ = 0 is exactly mutual top-1. The kept pairs of a shop pair form a
-bipartite graph; each connected component is one correspondence, typed by its
-number of columns on each side.
+correspondences. Slide 6 also asks for 1:n, n:1 and n:m (e.g. one `price`
+column in one shop ↔ `lowprice` + `highprice` in another).
+
+**Selection MaxDelta + Both** (as in COMA; Do & Rahm 2002, Massmann et al.
+2011, `wdc_complex.py`). On the combined matrix with the type-blocker
+prefilter, a cell (i, j) is kept when its score is within a relative distance
+δ of the best score of its row **and** of its column:
+
+```
+score(i, j) ≥ (1 − δ) · max(row i)   and   score(i, j) ≥ (1 − δ) · max(column j)
+```
+
+δ = 0 is exactly mutual top-1. With δ > 0 a column can keep several
+*near-best* partners instead of only the single best one.
+
+**From kept cells to correspondences.** The kept cells of one shop pair form
+a bipartite graph (columns of shop A on one side, of shop B on the other).
+Each connected component is one correspondence, typed by its number of
+columns on each side: one column on each side is 1:1, one on the left and
+several on the right is 1:n, and so on.
+
+Example: shop A has only `offers.price`; shop B has `offers.lowprice` and
+`offers.highprice`. Both columns of B score almost equally well against
+`offers.price`, so with δ = 0.05 both are kept, they form one component, and
+the result is a 1:2 correspondence.
 
 | δ | 1:1 | 1:n | n:1 | n:m | Columns in 1:n/n:1/n:m |
 |---|---|---|---|---|---|
@@ -234,11 +498,49 @@ correspondences are written to `results/<run>/complex_correspondences.csv`.
 
 ## 7. Evaluation against the ground truth
 
-`tools/wdc_evaluate.py` scores the same run against `ground_truth/wdc_product/`
-(1,110 evaluated columns, 32,687 corresponding pairs). Precision is the share of
-predicted pairs that are correct; recall is the share of reference pairs found.
-A 1:1 selection (mutual top-1, clustering) can reach at most **78.9% recall**,
-because the reference allows several columns of one shop per concept.
+### 7.1 How the ground truth was built
+
+`tools/wdc_gt.py build` gives every column a **concept** (82 in total). Two
+columns of different shops correspond when they have the same concept.
+Labels follow the meaning of the values, not the header. They are built in
+layers, each later layer overriding the earlier ones:
+
+1. **AI draft:** pre-labels per column, derived from the header paths only.
+2. **Concept rules** (`concept_rules.csv`): group-level decisions that merge
+   synonyms (e.g. `manufacturer.name` → `brand`, `offers.minprice` →
+   `lowprice`).
+3. **Identifier checks in code:** a column of an identifier concept (sku,
+   mpn, gtin, isbn, productid) where at least 80% of the values are valid
+   GTIN/EAN/UPC/ISBN codes by check digit becomes `gtin`, whatever its header
+   says; an mpn or productid that equals the shop's SKU column in at least
+   90% of the rows (and at least 5 rows) becomes `sku`.
+4. **Overrides** (`overrides.csv`): decisions per column after looking at the
+   values; `_exclude` removes a column from the evaluation.
+
+`tools/wdc_gt.py audit` flags labels that the values contradict (for example
+a column whose type differs from the other columns of its concept, a "brand"
+that looks like "Last, First", or a "name" that is one word long), so they
+could be checked by hand.
+
+Several columns of one shop may share a concept when they carry the same
+information (`name` and `url.name`), so the reference contains 1:n
+correspondences.
+
+### 7.2 Metrics
+
+`tools/wdc_evaluate.py` scores the same run against the ground truth (1,110
+evaluated columns, 32,687 corresponding pairs). Every method is treated as a
+set of column pairs over all shop pairs:
+
+- **Precision** = correct predicted pairs / predicted pairs;
+- **Recall** = correct predicted pairs / reference pairs;
+- **F1** = 2 · P · R / (P + R).
+
+For the clustering, every pair of columns in one cluster counts as predicted.
+A 1:1 selection (mutual top-1, clustering) can reach at most **78.9%
+recall**, because the reference allows several columns of one shop per
+concept and a 1:1 selection keeps only one of them. The bound is a maximum
+bipartite matching of the reference pairs per shop pair.
 
 | Method | Predicted | P | R | F1 |
 |---|---|---|---|---|
@@ -255,6 +557,9 @@ because the reference allows several columns of one shop per concept.
 | Clustering (mean + type blocker) | 27,532 | 79.8% | 67.2% | 73.0% |
 | MaxDelta 0.05 (1:n allowed) | 32,342 | 71.2% | 70.4% | 70.8% |
 
+For the blockers, the recall column is the share of reference pairs that
+survive the blocker:
+
 | Blocker | RR | Recall of reference pairs |
 |---|---|---|
 | Type, one pass | 75.4% | 93.3% |
@@ -266,20 +571,25 @@ because the reference allows several columns of one shop per concept.
 | Inverted index on value tokens | 81.1% | 64.1% |
 | MinHash + LSH | 99.1% | 11.0% |
 
-Findings:
+The blockers from the literature are in section 4.3.
+
+### 7.3 Findings
 
 1. **The label matcher is favoured.** The reference started from header names,
-   so Levenshtein and every mean containing it look better than matching by
-   values can be. The fair figure for matching by values is the mean of the six
-   value matchers: F1 59.8%.
+   and schema.org headers are nearly identical across shops, so Levenshtein
+   and every mean containing it look better than matching by values can be.
+   The fair figure for matching by values is the mean of the six value
+   matchers: F1 59.8%.
 2. **Of the value matchers, CharDistribution is best** (F1 49.8%).
    JensenShannon is precise (73.9%) but finds few pairs. PMF and ValueShapeRole
-   are mostly wrong: under 20% precision.
+   are mostly wrong: under 20% precision. For PMF the reason is that it
+   ignores the values, so all columns with mostly distinct values look alike.
 3. **Two-pass type blocking is confirmed by the reference.** It keeps 99.5% of
    the true pairs while removing 71.5% of all pairs, and it improves the mean's
    precision and recall. PMF and ValueShapeRole lost many correspondences to this
    blocker in section 4; those correspondences were mostly wrong.
-4. **Clustering** raises precision slightly (79.8%) at the same recall.
+4. **Clustering** raises precision slightly (79.8%) at the same recall: the
+   one-column-per-shop rule refuses some wrong pairs.
    **MaxDelta** trades 7 points of precision for 3 points of recall.
 5. **Per concept** (value matchers): fixed formats are found almost perfectly
    (currency 99.6% / 99.6%, availability 90%). Identifiers (sku, gtin, mpn),
@@ -291,8 +601,15 @@ Findings:
 - The reference for PC is each matcher's own decisions, not the truth
   (section 7 adds the evaluation against a real reference): PC
   measures how much a blocker changes a matcher's result, not whether that
-  result is correct. Mutual top-1 always picks a partner when one has a
+  result is correct.
+- Mutual top-1 has no threshold. It always picks a partner when one has a
   positive score, so weak matchers produce many doubtful correspondences.
+- Min-max normalization is done per shop pair, so the best cell of every
+  matrix scores 1 even when the two shops have little in common. Scores of
+  different shop pairs are therefore not directly comparable, which also
+  affects the strongest-first order of the clustering.
+- The ground truth started from AI labels of the header names; this favours
+  the label matcher (section 7.3).
 - Only the WDC Product corpus was used, not WikiDBs, SchemaPile or
   SportsTables.
 - 1:n/n:m correspondences are only *candidates*: δ is chosen by inspection,

@@ -54,7 +54,12 @@ public class MatchingStep extends MatchStep {
                 simMatrix = matcher.match(matchTask, this);
             }
             matchTask.setSimMatrix(this, matcher, simMatrix);
-            PaperEvaluationRecorder.record(matchTask,this,matcher,(System.nanoTime()-started)/1e6,fromCache);
+            double wallMs = (System.nanoTime() - started) / 1e6;
+            if (!fromCache) {
+                log.debug("Finished " + this.line + ". line matcher " + matcher.toString() + " in "
+                        + String.format(java.util.Locale.ROOT, "%.4f", wallMs) + " ms");
+            }
+            PaperEvaluationRecorder.record(matchTask,this,matcher,wallMs,fromCache);
         }
     }
 
