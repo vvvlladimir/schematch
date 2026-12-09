@@ -140,6 +140,7 @@ raw JSON ──wdc_expand──► 100 CSV ──wdc_prepare──► cleaned ta
 | Clustering | `tools/wdc_schema.py` |
 | 1:n and n:m correspondences | `tools/wdc_complex.py` |
 | Evaluation against the ground truth | `tools/wdc_evaluate.py` |
+| Step 2: patterns between corresponding columns | `tools/wdc_patterns.py` ([report](wdc-step2-patterns-report.md)) |
 
 ### 3.1 Running Schematch on all shop pairs
 
@@ -616,7 +617,8 @@ The blockers from the literature are in section 4.3.
   not tuned, and the selection cannot tell a real 1:n (price range) from two
   similar-looking columns (availability, condition).
 - Step 2 of the "Vorgehensweise" (dependencies between corresponding columns:
-  co-occurrence, encodings, merges, units, naming rules) is not done.
+  co-occurrence, encodings, merges, units, naming rules, order) is in
+  [wdc-step2-patterns-report.md](wdc-step2-patterns-report.md) (`tools/wdc_patterns.py`).
 - Blocking and clustering are Python tools around Schematch, not part of the
   Java framework.
 - Not tried from the course ideas: blockers on column names, on joinable
